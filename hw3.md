@@ -68,6 +68,7 @@ flowchart LR
     UC03 -.->|"<<include>>"| UC06
     UC04 -.->|"<<include>>"| UC07
     UC09 -.->|"<<extend>>"| UC08
+    ```
 
     ---
 
