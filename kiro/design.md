@@ -20,6 +20,7 @@
 ```
 server.py          HTTP 伺服器、路由、API handlers、權限檢查
 db.py              連線、建表、密碼雜湊、Seed Data
+services.py        候補遞補、站內通知與活動前一天提醒的邏輯
 public/
   index.html       頁面骨架
   app.js           前端：路由、各頁面渲染、API 呼叫
@@ -35,7 +36,13 @@ data/app.db        執行後產生（SQLite）
 users(id, name, email UNIQUE, password_hash, role['user'|'admin'], created_at)
 events(id, title, start_time, location, deadline, capacity>0, description, created_at)
 registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_id, user_id))
+waitlist(id, event_id→events, user_id→users, created_at, UNIQUE(event_id, user_id))
+notifications(id, user_id→users, event_id→events, type['reminder'|'promoted'], message, is_read, created_at)
 ```
+
+- 候補順位不另存：以 `waitlist.id` 由小到大排序，「排第幾位」= 同活動中 `id <=` 自己的筆數。
+- `notifications` 有部分唯一索引 `UNIQUE(user_id, event_id) WHERE type='reminder'`，搭配 `INSERT OR IGNORE`，由資料庫保證同一人同一活動只會有一則提醒，因此背景排程重複執行也不會重複發送。
+- 既有的 `data/app.db` 啟動時會自動補建新資料表（`CREATE TABLE IF NOT EXISTS`），但不會補 Seed Data；要看到完整 Demo 資料請刪除 `data/` 後重啟。
 
 - 時間以 `YYYY-MM-DDTHH:MM` 字串存放（本機時間），字串可直接比較大小。
 - **剩餘名額不另存欄位**：`capacity − COUNT(registrations)`。取消報名即刪除該列，名額自然加 1，不會有計數不同步的問題。
@@ -43,7 +50,8 @@ registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_i
 
 ### 活動狀態（對目前使用者）
 
-依序判斷：`registered`（已報名）→ `closed`（現在 > 截止時間）→ `full`（剩餘 = 0）→ `open`。
+依序判斷：`registered`（已報名）→ `waitlisted`（候補中）→ `closed`（現在 > 截止時間）→ `full`（剩餘 = 0）→ `open`。
+學生看到 `full` 時，按鈕為「加入候補」。
 
 ### Seed Data（首次啟動，時間皆相對於啟動當下）
 
@@ -52,7 +60,9 @@ registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_i
 | 資工系迎新茶會 | 50（已報名 2） | 可報名 |
 | AI 工作坊：用 Python 做出第一個模型 | 3（已報名 3） | 已額滿 |
 | 校園路跑嘉年華 | 100（已報名 1） | 報名已截止 |
-| 職涯講座：履歷與面試攻略 | 5（已報名 3，含 `student@test.com`） | 可報名，測試學生顯示「已報名」 |
+| 社團博覽會 | 60（已報名 3，含 `student@test.com`） | 可報名，測試學生顯示「已報名」；約 20 小時後開始，啟動時就會發出活動前一天提醒 |
+
+AI 工作坊另有候補 1 人（張大同，第 1 位）。
 
 另有 4 位示範學生（密碼皆 `1234`）用來填充名單：王小明、陳小華、林小美、張大同。
 
@@ -65,16 +75,22 @@ registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_i
 | POST | `/api/register` | 公開 | 註冊學生帳號並登入 |
 | POST | `/api/login` | 公開 | 登入，設定 `sid` Cookie |
 | POST | `/api/logout` | 公開 | 登出 |
-| GET | `/api/me` | 公開 | 目前使用者，未登入為 `null` |
+| GET | `/api/me` | 公開 | 目前使用者（未登入為 `null`）與未讀通知數 `unread` |
 | GET | `/api/events` | 公開 | 活動列表（含剩餘名額、對目前使用者的狀態） |
 | GET | `/api/events/{id}` | 公開 | 活動詳情 |
 | POST | `/api/events/{id}/register` | 學生 | 報名 |
-| GET | `/api/my-registrations` | 登入 | 我的報名 |
-| DELETE | `/api/registrations/{id}` | 本人 | 取消報名 |
+| POST | `/api/events/{id}/waitlist` | 學生 | 加入候補（限額滿且未截止） |
+| GET | `/api/my-registrations` | 登入 | 我的報名與候補（含目前順位） |
+| DELETE | `/api/registrations/{id}` | 本人 | 取消報名，並自動遞補候補第一位 |
+| DELETE | `/api/waitlist/{id}` | 本人 | 取消候補 |
+| GET | `/api/notifications` | 登入 | 最近 50 則通知與未讀數 |
+| POST | `/api/notifications/read` | 登入 | 全部標示為已讀 |
 | POST | `/api/admin/events` | 管理員 | 新增活動 |
-| GET | `/api/admin/events/{id}/registrations` | 管理員 | 活動與報名名單 |
+| GET | `/api/admin/events/{id}/registrations` | 管理員 | 活動、報名名單與候補名單 |
+| GET | `/api/admin/dashboard` | 管理員 | 儀表板統計資料 |
+| POST | `/api/admin/send-reminders` | 管理員 | 立即檢查並發送活動前一天提醒，回傳 `sent` 數量 |
 
-狀態碼：400 輸入不合法或已截止、401 未登入、403 權限不足、404 不存在、409 已額滿 / 重複報名 / Email 已註冊。
+狀態碼：400 輸入不合法或已截止、401 未登入、403 權限不足、404 不存在、409 已額滿 / 重複報名 / 重複候補 / 仍有名額 / Email 已註冊。
 
 ### 報名流程（`POST /api/events/{id}/register`）
 
@@ -83,6 +99,18 @@ registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_i
 3. 依序檢查：活動存在 → 未重複報名 → 未超過截止時間 → 人數未達上限。
 4. 寫入 `registrations`，`COMMIT`；任何檢查失敗則 `ROLLBACK` 並回傳對應錯誤。
 
+### 候補與遞補
+
+- **加入候補**（`POST /api/events/{id}/waitlist`）同樣在 `BEGIN IMMEDIATE` 內檢查：未報名、未在候補、未截止、確實額滿，才寫入 `waitlist`。
+- **取消報名**（`DELETE /api/registrations/{id}`）在同一筆交易內完成三件事：刪除報名、呼叫 `services.promote_waitlist()`、寫入遞補通知。`promote_waitlist` 在名額未滿且有候補時，取 `waitlist.id` 最小的一筆轉成 `registrations` 並通知；若一次空出多個名額會重複執行到補滿為止。
+- 因為取消與遞補是同一筆交易，不會出現「名額空出但被別人直接報名搶走」的空窗。
+
+### 活動前一天提醒
+
+- `services.send_due_reminders()` 找出 `start_time` 在「現在」到「24 小時後」之間的活動，對每位已報名者新增 `reminder` 通知；由唯一索引避免重複。
+- 觸發方式有兩種：`server.py` 啟動一條背景執行緒（daemon），啟動時及之後每 60 秒執行一次；管理員也可呼叫 `POST /api/admin/send-reminders` 手動觸發。
+- 通知只寫入資料庫（站內通知），沒有對外寄信。
+
 ## 5. 前端設計
 
 | 路由 | 頁面 | 備註 |
@@ -90,11 +118,14 @@ registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_i
 | `#/` | 活動列表 | 卡片網格，`auto-fill` 自動換行 |
 | `#/event/{id}` | 活動詳情 | 按鈕依登入狀態與活動狀態切換（見需求 R3） |
 | `#/login`、`#/register` | 登入、註冊 | 登入頁提供測試帳號一鍵填入 |
-| `#/my` | 我的報名 | 取消前 `confirm` |
+| `#/my` | 我的報名 | 取消報名、取消候補前都有 `confirm`；候補區顯示目前順位 |
+| `#/notifications` | 通知 | 未讀以「新」標示；開啟頁面後標示全部已讀 |
+| `#/admin/dashboard` | 儀表板 | 管理員登入後的預設頁；統計卡片、報名率長條圖（純 CSS `<progress>`）、即將舉行、最近報名、提醒按鈕 |
 | `#/admin` | 後台管理 | 左側新增活動表單，右側活動列表 |
-| `#/admin/event/{id}` | 報名名單 | 姓名、Email、報名時間 |
+| `#/admin/event/{id}` | 報名名單 | 報名名單與候補名單 |
 
-- 導覽列依角色顯示不同項目；後台頁面在前端也檢查角色（真正的權限在後端）。
+- 導覽列依角色顯示不同項目（學生：我的報名、通知；管理員：儀表板、後台管理）；後台頁面在前端也檢查角色（真正的權限在後端）。
+- 每次換頁會先呼叫 `/api/me` 同步登入狀態與未讀數；另每 30 秒輪詢一次，有新通知時更新導覽列徽章並顯示提示。
 - 所有使用者資料經 `esc()` 跳脫後才放入 HTML。
 - 按鈕送出期間停用，避免連點；報名成功或失敗後都重新載入最新狀態。
 - RWD：卡片網格最小寬 290px；後台在 800px 以下改為單欄；名單表格可橫向捲動。
@@ -113,3 +144,5 @@ registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_i
 - 未做登入失敗次數限制、CSRF token（以 SameSite Cookie 與僅接受 JSON 作為基本防護）。
 - Session 存於記憶體，重啟後需重新登入。
 - 無活動編輯、刪除與分頁功能。
+- 通知只有站內通知，沒有 Email / 簡訊；通知靠輪詢更新，不是即時推播。
+- 提醒排程在伺服器程序內執行，伺服器沒開就不會發送（重新啟動後會補發，因為條件是「24 小時內開始」）。

@@ -9,20 +9,24 @@ import secrets
 import sqlite3
 import sys
 import threading
+import time
 import traceback
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 import db
+import services
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("PORT", "8000"))
 PUBLIC_DIR = os.path.join(db.BASE_DIR, "public")
 COOKIE_NAME = "sid"
 MAX_BODY = 64 * 1024
+REMINDER_INTERVAL = 60  # 秒：多久檢查一次是否有活動需要發送提醒
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 SESSIONS = {}  # token -> user_id（存在記憶體，重啟伺服器後需重新登入）
@@ -142,20 +146,38 @@ def user_view(row):
 # ---------- 活動資料組裝 ----------
 
 EVENT_SQL = (
-    "SELECT e.*, (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id) AS registered_count "
+    "SELECT e.*, "
+    "(SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id) AS registered_count, "
+    "(SELECT COUNT(*) FROM waitlist w WHERE w.event_id = e.id) AS waitlist_count "
     "FROM events e"
 )
 
-
-def now_minute():
-    return datetime.now().strftime(db.TIME_FMT)
+now_minute = db.now_minute
 
 
-def event_view(row, my_regs, now):
+@contextmanager
+def write_tx(conn):
+    """寫入交易：BEGIN IMMEDIATE 先取得寫入鎖，讓「檢查 → 寫入」不會被其他請求插隊。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def event_view(row, my_regs, now, my_wait=None):
+    my_wait = my_wait or {}
     remaining = max(row["capacity"] - row["registered_count"], 0)
     reg_id = my_regs.get(row["id"])
+    wait_id, wait_pos = my_wait.get(row["id"], (None, None))
     if reg_id:
         state = "registered"
+    elif wait_id:
+        state = "waitlisted"
     elif now > row["deadline"]:
         state = "closed"
     elif remaining <= 0:
@@ -172,8 +194,11 @@ def event_view(row, my_regs, now):
         "description": row["description"],
         "registered_count": row["registered_count"],
         "remaining": remaining,
-        "state": state,  # open / full / closed / registered
+        "waitlist_count": row["waitlist_count"],
+        "state": state,  # open / full / closed / registered / waitlisted
         "my_registration_id": reg_id,
+        "my_waitlist_id": wait_id,
+        "waitlist_position": wait_pos,
         "can_cancel": bool(reg_id) and now < row["start_time"],
     }
 
@@ -187,11 +212,32 @@ def my_registrations_map(ctx):
     return {r["event_id"]: r["id"] for r in rows}
 
 
+def my_waitlist_map(ctx):
+    """event_id -> (候補 id, 目前排第幾位)"""
+    if not ctx.user:
+        return {}
+    rows = ctx.conn.execute(
+        "SELECT w.id, w.event_id, "
+        "(SELECT COUNT(*) FROM waitlist x WHERE x.event_id = w.event_id AND x.id <= w.id) AS pos "
+        "FROM waitlist w WHERE w.user_id = ?",
+        (ctx.user["id"],),
+    ).fetchall()
+    return {r["event_id"]: (r["id"], r["pos"]) for r in rows}
+
+
 def load_event(ctx, event_id):
     row = ctx.conn.execute(EVENT_SQL + " WHERE e.id = ?", (event_id,)).fetchone()
     if not row:
         raise ApiError(404, "找不到活動")
-    return event_view(row, my_registrations_map(ctx), now_minute())
+    return event_view(row, my_registrations_map(ctx), now_minute(), my_waitlist_map(ctx))
+
+
+def unread_count(ctx):
+    if not ctx.user:
+        return 0
+    return ctx.conn.execute(
+        "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0", (ctx.user["id"],)
+    ).fetchone()[0]
 
 
 # ---------- API handlers ----------
@@ -235,27 +281,31 @@ def h_logout(ctx):
 
 
 def h_me(ctx):
-    return 200, {"user": user_view(ctx.user) if ctx.user else None}
+    return 200, {"user": user_view(ctx.user) if ctx.user else None, "unread": unread_count(ctx)}
 
 
 def h_events(ctx):
-    my_regs, now = my_registrations_map(ctx), now_minute()
+    my_regs, my_wait, now = my_registrations_map(ctx), my_waitlist_map(ctx), now_minute()
     rows = ctx.conn.execute(EVENT_SQL + " ORDER BY e.start_time, e.id").fetchall()
-    return 200, {"events": [event_view(r, my_regs, now) for r in rows]}
+    return 200, {"events": [event_view(r, my_regs, now, my_wait) for r in rows]}
 
 
 def h_event_detail(ctx, event_id):
     return 200, {"event": load_event(ctx, int(event_id))}
 
 
-def h_signup(ctx, event_id):
+def require_student(ctx):
     user = ctx.require_login()
     if user["role"] != "user":
         raise ApiError(403, "管理員帳號不能報名活動")
+    return user
+
+
+def h_signup(ctx, event_id):
+    user = require_student(ctx)
     event_id = int(event_id)
     conn = ctx.conn
-    conn.execute("BEGIN IMMEDIATE")  # 鎖定寫入，避免同時報名超過名額
-    try:
+    with write_tx(conn):  # 鎖定寫入，避免同時報名超過名額
         event = conn.execute(EVENT_SQL + " WHERE e.id = ?", (event_id,)).fetchone()
         if not event:
             raise ApiError(404, "找不到活動")
@@ -267,16 +317,50 @@ def h_signup(ctx, event_id):
             raise ApiError(400, "報名已截止")
         if event["registered_count"] >= event["capacity"]:
             raise ApiError(409, "名額已額滿")
+        # 若先前在候補名單中（理論上不會發生），一併移除
+        conn.execute("DELETE FROM waitlist WHERE event_id = ? AND user_id = ?", (event_id, user["id"]))
         conn.execute(
             "INSERT INTO registrations (event_id, user_id, created_at) VALUES (?,?,?)",
             (event_id, user["id"], db.now_stamp()),
         )
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
     return 201, {"event": load_event(ctx, event_id)}
+
+
+def h_waitlist_join(ctx, event_id):
+    user = require_student(ctx)
+    event_id = int(event_id)
+    conn = ctx.conn
+    with write_tx(conn):
+        event = conn.execute(EVENT_SQL + " WHERE e.id = ?", (event_id,)).fetchone()
+        if not event:
+            raise ApiError(404, "找不到活動")
+        if conn.execute(
+            "SELECT 1 FROM registrations WHERE event_id = ? AND user_id = ?", (event_id, user["id"])
+        ).fetchone():
+            raise ApiError(409, "你已報名此活動")
+        if conn.execute(
+            "SELECT 1 FROM waitlist WHERE event_id = ? AND user_id = ?", (event_id, user["id"])
+        ).fetchone():
+            raise ApiError(409, "你已在候補名單中")
+        if now_minute() > event["deadline"]:
+            raise ApiError(400, "報名已截止，無法候補")
+        if event["registered_count"] < event["capacity"]:
+            raise ApiError(409, "目前還有名額，請直接報名")
+        conn.execute(
+            "INSERT INTO waitlist (event_id, user_id, created_at) VALUES (?,?,?)",
+            (event_id, user["id"], db.now_stamp()),
+        )
+    return 201, {"event": load_event(ctx, event_id)}
+
+
+def h_waitlist_leave(ctx, wait_id):
+    user = ctx.require_login()
+    cur = ctx.conn.execute(
+        "DELETE FROM waitlist WHERE id = ? AND user_id = ?", (int(wait_id), user["id"])
+    )
+    if cur.rowcount == 0:
+        raise ApiError(404, "找不到這筆候補紀錄")
+    return 200, {"ok": True}
 
 
 def h_my_registrations(ctx):
@@ -300,21 +384,61 @@ def h_my_registrations(ctx):
         }
         for r in rows
     ]
-    return 200, {"registrations": items}
+    wait_rows = ctx.conn.execute(
+        "SELECT w.id, w.created_at, e.id AS event_id, e.title, e.start_time, e.location, "
+        "(SELECT COUNT(*) FROM waitlist x WHERE x.event_id = w.event_id AND x.id <= w.id) AS position "
+        "FROM waitlist w JOIN events e ON e.id = w.event_id WHERE w.user_id = ? ORDER BY e.start_time, w.id",
+        (user["id"],),
+    ).fetchall()
+    waitlist = [
+        {
+            "waitlist_id": r["id"], "joined_at": r["created_at"], "event_id": r["event_id"],
+            "title": r["title"], "start_time": r["start_time"], "location": r["location"],
+            "position": r["position"],
+        }
+        for r in wait_rows
+    ]
+    return 200, {"registrations": items, "waitlist": waitlist}
 
 
 def h_cancel(ctx, reg_id):
     user = ctx.require_login()
-    row = ctx.conn.execute(
-        "SELECT r.id, e.start_time FROM registrations r JOIN events e ON e.id = r.event_id "
-        "WHERE r.id = ? AND r.user_id = ?",
-        (int(reg_id), user["id"]),
-    ).fetchone()
-    if not row:
-        raise ApiError(404, "找不到這筆報名紀錄")
-    if now_minute() >= row["start_time"]:
-        raise ApiError(400, "活動已開始，無法取消報名")
-    ctx.conn.execute("DELETE FROM registrations WHERE id = ?", (row["id"],))
+    conn = ctx.conn
+    with write_tx(conn):
+        row = conn.execute(
+            "SELECT r.id, r.event_id, e.start_time FROM registrations r JOIN events e ON e.id = r.event_id "
+            "WHERE r.id = ? AND r.user_id = ?",
+            (int(reg_id), user["id"]),
+        ).fetchone()
+        if not row:
+            raise ApiError(404, "找不到這筆報名紀錄")
+        if now_minute() >= row["start_time"]:
+            raise ApiError(400, "活動已開始，無法取消報名")
+        conn.execute("DELETE FROM registrations WHERE id = ?", (row["id"],))
+        promoted = services.promote_waitlist(conn, row["event_id"])  # 名額 +1，候補第一位自動遞補
+    return 200, {"ok": True, "promoted": promoted}
+
+
+def h_notifications(ctx):
+    user = ctx.require_login()
+    rows = ctx.conn.execute(
+        "SELECT id, event_id, type, message, is_read, created_at FROM notifications "
+        "WHERE user_id = ? ORDER BY id DESC LIMIT 50",
+        (user["id"],),
+    ).fetchall()
+    return 200, {
+        "notifications": [
+            {"id": r["id"], "event_id": r["event_id"], "type": r["type"], "message": r["message"],
+             "is_read": bool(r["is_read"]), "created_at": r["created_at"]}
+            for r in rows
+        ],
+        "unread": unread_count(ctx),
+    }
+
+
+def h_notifications_read(ctx):
+    user = ctx.require_login()
+    ctx.conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ?", (user["id"],))
     return 200, {"ok": True}
 
 
@@ -345,13 +469,65 @@ def h_admin_registrations(ctx, event_id):
         "JOIN users u ON u.id = r.user_id WHERE r.event_id = ? ORDER BY r.created_at, r.id",
         (event["id"],),
     ).fetchall()
+    wait_rows = ctx.conn.execute(
+        "SELECT w.id, w.created_at, u.name, u.email FROM waitlist w "
+        "JOIN users u ON u.id = w.user_id WHERE w.event_id = ? ORDER BY w.id",
+        (event["id"],),
+    ).fetchall()
     return 200, {
         "event": event,
         "registrations": [
             {"id": r["id"], "name": r["name"], "email": r["email"], "registered_at": r["created_at"]}
             for r in rows
         ],
+        "waitlist": [
+            {"id": r["id"], "position": i + 1, "name": r["name"], "email": r["email"], "joined_at": r["created_at"]}
+            for i, r in enumerate(wait_rows)
+        ],
     }
+
+
+def h_admin_dashboard(ctx):
+    ctx.require_admin()
+    conn, now = ctx.conn, now_minute()
+    events = [
+        event_view(r, {}, now)
+        for r in conn.execute(EVENT_SQL + " ORDER BY e.start_time, e.id").fetchall()
+    ]
+    for ev in events:
+        ev["fill_rate"] = round(ev["registered_count"] * 100 / ev["capacity"])
+    status = {"open": 0, "full": 0, "closed": 0}
+    for ev in events:
+        status[ev["state"]] += 1
+    recent = conn.execute(
+        "SELECT u.name, e.id AS event_id, e.title, r.created_at FROM registrations r "
+        "JOIN users u ON u.id = r.user_id JOIN events e ON e.id = r.event_id "
+        "ORDER BY r.created_at DESC, r.id DESC LIMIT 10"
+    ).fetchall()
+    return 200, {
+        "totals": {
+            "events": len(events),
+            "students": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'user'").fetchone()[0],
+            "registrations": sum(e["registered_count"] for e in events),
+            "seats": sum(e["capacity"] for e in events),
+            "waitlist": sum(e["waitlist_count"] for e in events),
+            "reminders_sent": conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE type = 'reminder'"
+            ).fetchone()[0],
+        },
+        "status": status,
+        "events": events,
+        "upcoming": [e for e in events if e["start_time"] > now][:5],
+        "recent": [
+            {"name": r["name"], "event_id": r["event_id"], "title": r["title"], "registered_at": r["created_at"]}
+            for r in recent
+        ],
+    }
+
+
+def h_admin_send_reminders(ctx):
+    ctx.require_admin()
+    return 200, {"sent": services.send_due_reminders(ctx.conn)}
 
 
 ROUTES = [
@@ -362,10 +538,16 @@ ROUTES = [
     ("GET", r"/api/events", h_events),
     ("GET", r"/api/events/(\d+)", h_event_detail),
     ("POST", r"/api/events/(\d+)/register", h_signup),
+    ("POST", r"/api/events/(\d+)/waitlist", h_waitlist_join),
     ("GET", r"/api/my-registrations", h_my_registrations),
     ("DELETE", r"/api/registrations/(\d+)", h_cancel),
+    ("DELETE", r"/api/waitlist/(\d+)", h_waitlist_leave),
+    ("GET", r"/api/notifications", h_notifications),
+    ("POST", r"/api/notifications/read", h_notifications_read),
     ("POST", r"/api/admin/events", h_admin_create_event),
     ("GET", r"/api/admin/events/(\d+)/registrations", h_admin_registrations),
+    ("GET", r"/api/admin/dashboard", h_admin_dashboard),
+    ("POST", r"/api/admin/send-reminders", h_admin_send_reminders),
 ]
 
 
@@ -453,10 +635,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+def reminder_loop():
+    """背景執行緒：啟動時與之後每分鐘檢查一次，發送「活動前一天」提醒。"""
+    while True:
+        try:
+            conn = db.connect()
+            try:
+                sent = services.send_due_reminders(conn)
+            finally:
+                conn.close()
+            if sent:
+                print(f"[reminder] sent {sent} notification(s)")
+        except Exception:
+            traceback.print_exc()
+        time.sleep(REMINDER_INTERVAL)
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     db.init_db()
+    threading.Thread(target=reminder_loop, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     url = f"http://localhost:{PORT}"
     print(f"Event signup demo running at {url}  (Ctrl+C to stop)")

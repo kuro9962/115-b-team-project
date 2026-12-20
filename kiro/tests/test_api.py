@@ -81,8 +81,9 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(ev["資工系迎新茶會"]["state"], "open")
         self.assertEqual(ev["AI 工作坊：用 Python 做出第一個模型"]["state"], "full")
         self.assertEqual(ev["AI 工作坊：用 Python 做出第一個模型"]["remaining"], 0)
+        self.assertEqual(ev["AI 工作坊：用 Python 做出第一個模型"]["waitlist_count"], 1)
         self.assertEqual(ev["校園路跑嘉年華"]["state"], "closed")
-        self.assertEqual(self.events(self.client("student@test.com"))["職涯講座：履歷與面試攻略"]["state"], "registered")
+        self.assertEqual(self.events(self.client("student@test.com"))["社團博覽會"]["state"], "registered")
 
     def test_login(self):
         c = self.client()
@@ -156,6 +157,108 @@ class ApiTest(unittest.TestCase):
         for bad in ({"deadline": "2030-01-03T10:00"}, {"capacity": 0}, {"capacity": True},
                     {"title": "  "}, {"start_time": "not-a-time"}):
             self.assertEqual(admin.call("POST", "/api/admin/events", {**base, **bad})[0], 400, bad)
+
+    # ---------- 候補、通知、儀表板 ----------
+
+    def make_event(self, capacity, start_hours=72, deadline_hours=48, title="測試活動"):
+        admin = self.client("admin@test.com")
+        now = datetime.now()
+        status, data = admin.call("POST", "/api/admin/events", {
+            "title": title, "location": "X", "description": "", "capacity": capacity,
+            "start_time": (now + timedelta(hours=start_hours)).strftime(db.TIME_FMT),
+            "deadline": (now + timedelta(hours=deadline_hours)).strftime(db.TIME_FMT),
+        })
+        self.assertEqual(status, 201)
+        return data["event"]["id"]
+
+    def test_waitlist_join_rules(self):
+        c = self.client("student@test.com")
+        open_id = self.make_event(5)
+        self.assertEqual(c.call("POST", f"/api/events/{open_id}/waitlist")[0], 409)  # 還有名額
+        full_id = self.make_event(1)
+        self.client("ming@test.com").call("POST", f"/api/events/{full_id}/register")
+        status, data = c.call("POST", f"/api/events/{full_id}/waitlist")
+        self.assertEqual(status, 201)
+        self.assertEqual(data["event"]["state"], "waitlisted")
+        self.assertEqual(data["event"]["waitlist_position"], 1)
+        self.assertEqual(c.call("POST", f"/api/events/{full_id}/waitlist")[0], 409)  # 重複候補
+        self.assertEqual(c.call("POST", f"/api/events/{full_id}/register")[0], 409)  # 額滿仍不能直接報名
+        self.assertEqual(self.client("admin@test.com").call("POST", f"/api/events/{full_id}/waitlist")[0], 403)
+        # 已截止的活動不能候補
+        seed = self.events(c)["校園路跑嘉年華"]
+        self.assertEqual(c.call("POST", f"/api/events/{seed['id']}/waitlist")[0], 400)
+
+    def test_waitlist_auto_promotion_in_order_with_notification(self):
+        eid = self.make_event(1, title="遞補測試")
+        hua, mei, tung = (self.client(e) for e in ("hua@test.com", "mei@test.com", "tung@test.com"))
+        hua.call("POST", f"/api/events/{eid}/register")
+        mei.call("POST", f"/api/events/{eid}/waitlist")
+        tung.call("POST", f"/api/events/{eid}/waitlist")
+        self.assertEqual(self.events(tung)["遞補測試"]["waitlist_position"], 2)
+
+        regs = hua.call("GET", "/api/my-registrations")[1]["registrations"]
+        reg_id = next(r["registration_id"] for r in regs if r["event_id"] == eid)
+        status, data = hua.call("DELETE", f"/api/registrations/{reg_id}")
+        self.assertEqual((status, data["promoted"]), (200, 1))
+        ev = self.events(mei)["遞補測試"]
+        self.assertEqual((ev["state"], ev["remaining"]), ("registered", 0))     # 第一順位遞補，名額維持額滿
+        ev = self.events(tung)["遞補測試"]
+        self.assertEqual((ev["state"], ev["waitlist_position"]), ("waitlisted", 1))  # 第二順位前移
+        notes = mei.call("GET", "/api/notifications")[1]["notifications"]
+        self.assertTrue(any(n["type"] == "promoted" and n["event_id"] == eid for n in notes))
+        self.assertFalse(any(n["event_id"] == eid for n in tung.call("GET", "/api/notifications")[1]["notifications"]))
+
+    def test_leave_waitlist(self):
+        eid = self.make_event(1)
+        self.client("ming@test.com").call("POST", f"/api/events/{eid}/register")
+        c = self.client("hua@test.com")
+        wid = c.call("POST", f"/api/events/{eid}/waitlist")[1]["event"]["my_waitlist_id"]
+        self.assertEqual(self.client("mei@test.com").call("DELETE", f"/api/waitlist/{wid}")[0], 404)  # 不能取消別人的
+        self.assertEqual(c.call("DELETE", f"/api/waitlist/{wid}")[0], 200)
+        my = c.call("GET", "/api/my-registrations")[1]
+        self.assertFalse(any(w["event_id"] == eid for w in my["waitlist"]))
+
+    def test_reminders_sent_once_and_notifications_read(self):
+        eid = self.make_event(5, start_hours=5, deadline_hours=1, title="明日提醒測試")
+        c = self.client("ming@test.com")
+        c.call("POST", f"/api/events/{eid}/register")
+        far = self.make_event(5, title="三天後的活動")
+        c.call("POST", f"/api/events/{far}/register")
+        admin = self.client("admin@test.com")
+        self.assertGreaterEqual(admin.call("POST", "/api/admin/send-reminders")[1]["sent"], 1)
+        self.assertEqual(admin.call("POST", "/api/admin/send-reminders")[1]["sent"], 0)  # 不重複發送
+        notes = c.call("GET", "/api/notifications")[1]
+        reminders = [n for n in notes["notifications"] if n["type"] == "reminder"]
+        self.assertEqual([n["event_id"] for n in reminders], [eid])  # 只有 24 小時內的活動
+        self.assertEqual(c.call("GET", "/api/me")[1]["unread"], notes["unread"])
+        self.assertGreaterEqual(notes["unread"], 1)
+        c.call("POST", "/api/notifications/read")
+        self.assertEqual(c.call("GET", "/api/me")[1]["unread"], 0)
+        self.assertEqual(self.client("student@test.com").call("POST", "/api/admin/send-reminders")[0], 403)
+
+    def test_seed_reminder_for_student(self):
+        self.client("admin@test.com").call("POST", "/api/admin/send-reminders")
+        notes = self.client("student@test.com").call("GET", "/api/notifications")[1]["notifications"]
+        self.assertTrue(any(n["type"] == "reminder" and "社團博覽會" in n["message"] for n in notes))
+
+    def test_dashboard(self):
+        self.assertEqual(self.client("student@test.com").call("GET", "/api/admin/dashboard")[0], 403)
+        self.assertEqual(self.client().call("GET", "/api/admin/dashboard")[0], 401)
+        status, d = self.client("admin@test.com").call("GET", "/api/admin/dashboard")
+        self.assertEqual(status, 200)
+        t = d["totals"]
+        self.assertEqual(t["events"], len(d["events"]))
+        self.assertEqual(t["registrations"], sum(e["registered_count"] for e in d["events"]))
+        self.assertGreaterEqual(t["students"], 5)  # 5 位 Seed 學生，其他測試可能再註冊新帳號
+        self.assertEqual(sum(d["status"].values()), t["events"])
+        self.assertTrue(all(0 <= e["fill_rate"] <= 100 for e in d["events"]))
+        self.assertLessEqual(len(d["recent"]), 10)
+
+    def test_admin_event_registrations_include_waitlist(self):
+        ai = self.events(self.client())["AI 工作坊：用 Python 做出第一個模型"]
+        data = self.client("admin@test.com").call("GET", f"/api/admin/events/{ai['id']}/registrations")[1]
+        self.assertEqual(data["waitlist"][0]["name"], "張大同")
+        self.assertEqual(data["waitlist"][0]["position"], 1)
 
     def test_static_files_and_path_traversal(self):
         c = self.client()

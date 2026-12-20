@@ -79,6 +79,27 @@ progress::-moz-progress-bar { background: var(--primary); }
 .badge.full { background: var(--bad-bg); color: var(--bad); }
 .badge.closed { background: #e5e7eb; color: #4b5563; }
 .badge.registered { background: var(--info-bg); color: var(--info); }
+.badge.waitlisted { background: var(--warn-bg); color: var(--warn); }
+
+.dot { display: inline-block; min-width: 1.25rem; padding: 0 .35rem; border-radius: 999px; background: var(--bad); color: #fff; font-size: .75rem; line-height: 1.25rem; text-align: center; }
+.muted { color: var(--muted); font-size: .92rem; margin: 0 0 .75rem; }
+.note { margin: 0; padding: .6rem .85rem; background: var(--warn-bg); color: var(--warn); border-radius: 10px; font-size: .92rem; }
+.section-title { margin-top: 1.75rem; }
+.item.unread { border-color: var(--primary); background: #f5f6ff; }
+
+/* ---- 儀表板 ---- */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
+.stat { gap: .15rem; }
+.stat-num { font-size: 2.1rem; font-weight: 700; line-height: 1.2; color: var(--primary); }
+.stat-label { font-weight: 600; }
+.stat small { color: var(--muted); min-height: 1.2rem; }
+.two-col.wide { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+.stack { display: grid; gap: 1.25rem; }
+.bars { display: grid; gap: 1rem; }
+.bar-row { display: grid; gap: .3rem; color: inherit; }
+.bar-row:hover strong { color: var(--primary); }
+.bar-head { display: flex; justify-content: space-between; gap: .5rem; align-items: center; }
+.bar-row small { color: var(--muted); }
 
 /* ---- 按鈕與表單 ---- */
 .btn {
@@ -151,7 +172,7 @@ th { color: var(--muted); font-size: .85rem; font-weight: 600; }
 
 /* ---- RWD ---- */
 @media (max-width: 800px) {
-  .two-col { grid-template-columns: 1fr; }
+  .two-col, .two-col.wide { grid-template-columns: 1fr; }
 }
 @media (max-width: 520px) {
   h1 { font-size: 1.35rem; }
