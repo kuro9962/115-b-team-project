@@ -27,6 +27,11 @@ PUBLIC_DIR = os.path.join(db.BASE_DIR, "public")
 COOKIE_NAME = "sid"
 MAX_BODY = 64 * 1024
 REMINDER_INTERVAL = 60  # 秒：多久檢查一次是否有活動需要發送提醒
+UPLOAD_DIR = os.path.join(os.path.dirname(db.DB_PATH), "uploads")  # 上傳的海報（與資料庫放在同一個 data/ 下）
+MAX_POSTER = 5 * 1024 * 1024
+MAX_DRAIN = 20 * 1024 * 1024  # 超過上限的上傳最多讀掉這麼多再回 413，避免瀏覽器只看到連線中斷
+UPLOAD_NAME_RE = re.compile(r"poster-\d+-[0-9a-f]{16}\.(jpg|png|webp)")
+IMAGE_TYPES = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 SESSIONS = {}  # token -> user_id（存在記憶體，重啟伺服器後需重新登入）
@@ -104,6 +109,27 @@ class Ctx:
         if not isinstance(data, dict):
             raise ApiError(400, "請求格式錯誤")
         return data
+
+    def raw_body(self, limit):
+        """讀取原始（非 JSON）請求內容，例如上傳的圖片。"""
+        try:
+            length = int(self.h.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ApiError(400, "請求格式錯誤")
+        if length <= 0:
+            raise ApiError(400, "沒有收到檔案")
+        if length > limit:
+            if length > MAX_DRAIN:
+                self.h.close_connection = True
+            else:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.h.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            raise ApiError(413, f"檔案太大，上限 {limit // (1024 * 1024)} MB")
+        return self.h.rfile.read(length)
 
     @property
     def user(self):
@@ -192,6 +218,7 @@ def event_view(row, my_regs, now, my_wait=None):
         "deadline": row["deadline"],
         "capacity": row["capacity"],
         "description": row["description"],
+        "poster_url": row["poster"],
         "registered_count": row["registered_count"],
         "remaining": remaining,
         "waitlist_count": row["waitlist_count"],
@@ -461,6 +488,58 @@ def h_admin_create_event(ctx):
     return 201, {"event": load_event(ctx, cur.lastrowid)}
 
 
+def sniff_image(data):
+    """依檔案開頭的位元組判斷圖片格式，不信任瀏覽器送來的 Content-Type 或檔名。"""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def remove_uploaded_poster(poster_url):
+    """刪除先前上傳的海報檔；隨專案附的 /posters/ 範例海報不會被刪。"""
+    if poster_url and poster_url.startswith("/uploads/"):
+        name = poster_url[len("/uploads/"):]
+        if UPLOAD_NAME_RE.fullmatch(name):
+            try:
+                os.remove(os.path.join(UPLOAD_DIR, name))
+            except FileNotFoundError:
+                pass
+
+
+def h_admin_set_poster(ctx, event_id):
+    ctx.require_admin()
+    event_id = int(event_id)
+    data = ctx.raw_body(MAX_POSTER)
+    ext = sniff_image(data)
+    if not ext:
+        raise ApiError(400, "只接受 JPG、PNG 或 WebP 圖片")
+    row = ctx.conn.execute("SELECT poster FROM events WHERE id = ?", (event_id,)).fetchone()
+    if not row:
+        raise ApiError(404, "找不到活動")
+    name = f"poster-{event_id}-{secrets.token_hex(8)}{ext}"
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    with open(os.path.join(UPLOAD_DIR, name), "wb") as f:
+        f.write(data)
+    ctx.conn.execute("UPDATE events SET poster = ? WHERE id = ?", (f"/uploads/{name}", event_id))
+    remove_uploaded_poster(row["poster"])
+    return 200, {"event": load_event(ctx, event_id)}
+
+
+def h_admin_delete_poster(ctx, event_id):
+    ctx.require_admin()
+    event_id = int(event_id)
+    row = ctx.conn.execute("SELECT poster FROM events WHERE id = ?", (event_id,)).fetchone()
+    if not row:
+        raise ApiError(404, "找不到活動")
+    ctx.conn.execute("UPDATE events SET poster = NULL WHERE id = ?", (event_id,))
+    remove_uploaded_poster(row["poster"])
+    return 200, {"event": load_event(ctx, event_id)}
+
+
 def h_admin_registrations(ctx, event_id):
     ctx.require_admin()
     event = load_event(ctx, int(event_id))
@@ -561,6 +640,8 @@ ROUTES = [
     ("GET", r"/api/notifications", h_notifications),
     ("POST", r"/api/notifications/read", h_notifications_read),
     ("POST", r"/api/admin/events", h_admin_create_event),
+    ("PUT", r"/api/admin/events/(\d+)/poster", h_admin_set_poster),
+    ("DELETE", r"/api/admin/events/(\d+)/poster", h_admin_delete_poster),
     ("GET", r"/api/admin/events/(\d+)/registrations", h_admin_registrations),
     ("GET", r"/api/admin/dashboard", h_admin_dashboard),
     ("POST", r"/api/admin/send-reminders", h_admin_send_reminders),
@@ -585,21 +666,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.route("DELETE")
 
+    def do_PUT(self):
+        self.route("PUT")
+
     def route(self, method):
         path = urlparse(self.path).path
         if path.startswith("/api/"):
             self.handle_api(method, path)
+        elif method == "GET" and path.startswith("/uploads/"):
+            self.handle_upload(path[len("/uploads/"):])
         elif method == "GET":
             self.handle_static(path)
         else:
             self.send_json(405, {"error": "不支援的請求方法"})
 
-    def security_headers(self):
+    def security_headers(self, cache="no-store"):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:")
-        self.send_header("Cache-Control", "no-store")
+        # blob: 用於上傳前在瀏覽器內預覽所選圖片
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:")
+        self.send_header("Cache-Control", cache)
 
     def send_json(self, status, data, extra_headers=()):
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -629,6 +716,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": "伺服器發生錯誤"})
         finally:
             conn.close()
+
+    def handle_upload(self, name):
+        """提供上傳的海報。檔名由伺服器產生（含隨機字串），只接受固定格式，因此不會有路徑穿越問題。"""
+        name = unquote(name)
+        full = os.path.join(UPLOAD_DIR, name)
+        if not UPLOAD_NAME_RE.fullmatch(name) or not os.path.isfile(full):
+            return self.send_json(404, {"error": "找不到檔案"})
+        with open(full, "rb") as f:
+            payload = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", IMAGE_TYPES[os.path.splitext(name)[1]])
+        self.send_header("Content-Length", str(len(payload)))
+        self.security_headers(cache="public, max-age=86400")  # 檔名每次上傳都不同，可安心快取
+        self.end_headers()
+        self.wfile.write(payload)
 
     def handle_static(self, path):
         rel = unquote(path).lstrip("/") or "index.html"

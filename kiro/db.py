@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS events (
     deadline    TEXT    NOT NULL,
     capacity    INTEGER NOT NULL CHECK (capacity > 0),
     description TEXT    NOT NULL DEFAULT '',
+    poster      TEXT,                     -- 海報網址路徑（/uploads/... 或 /posters/...），沒有海報為 NULL
     created_at  TEXT    NOT NULL
 );
 CREATE TABLE IF NOT EXISTS registrations (
@@ -105,10 +106,22 @@ def init_db():
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # 舊版資料庫（尚無 poster 欄位）自動補欄位
+        columns = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
+        if "poster" not in columns:
+            conn.execute("ALTER TABLE events ADD COLUMN poster TEXT")
         _seed(conn)
     finally:
         conn.close()
 
+
+# Seed 活動的海報：隨專案附上的 SVG（public/posters/）
+SEED_POSTERS = {
+    "資工系迎新茶會": "/posters/welcome-tea.svg",
+    "AI 工作坊：用 Python 做出第一個模型": "/posters/ai-workshop.svg",
+    "校園路跑嘉年華": "/posters/fun-run.svg",
+    "社團博覽會": "/posters/club-expo.svg",
+}
 
 SURNAMES = "王李張劉陳楊黃趙吳周"
 GIVEN_NAMES = ["雅婷", "家豪", "怡君", "承翰", "佳穎", "冠宇", "思妤", "柏翰"]
@@ -189,9 +202,9 @@ def _seed(conn):
             ids[email] = cur.lastrowid
         for n, (title, start, place, deadline, cap, desc, attendees, waiters) in enumerate(events):
             cur = conn.execute(
-                "INSERT INTO events (title, start_time, location, deadline, capacity, description, created_at)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (title, start, place, deadline, cap, desc, now_stamp()),
+                "INSERT INTO events (title, start_time, location, deadline, capacity, description, poster, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (title, start, place, deadline, cap, desc, SEED_POSTERS.get(title), now_stamp()),
             )
             for i, email in enumerate(attendees):
                 conn.execute(

@@ -25,16 +25,18 @@ public/
   index.html       頁面骨架
   app.js           前端：路由、各頁面渲染、API 呼叫
   style.css        樣式（RWD）
+  posters/         Seed 活動的範例海報（SVG，隨專案附上）
 tests/test_api.py  API 整合測試
 start.bat          Windows 一鍵啟動
 data/app.db        執行後產生（SQLite）
+data/uploads/      管理員上傳的海報（與資料庫一起，刪除 data/ 即全部重置）
 ```
 
 ## 3. 資料模型
 
 ```
 users(id, name, email UNIQUE, password_hash, role['user'|'admin'], created_at)
-events(id, title, start_time, location, deadline, capacity>0, description, created_at)
+events(id, title, start_time, location, deadline, capacity>0, description, poster, created_at)
 registrations(id, event_id→events, user_id→users, created_at, UNIQUE(event_id, user_id))
 waitlist(id, event_id→events, user_id→users, created_at, UNIQUE(event_id, user_id))
 notifications(id, user_id→users, event_id→events, type['reminder'|'promoted'], message, is_read, created_at)
@@ -42,6 +44,8 @@ notifications(id, user_id→users, event_id→events, type['reminder'|'promoted'
 
 - 候補順位不另存：以 `waitlist.id` 由小到大排序，「排第幾位」= 同活動中 `id <=` 自己的筆數。
 - `notifications` 有部分唯一索引 `UNIQUE(user_id, event_id) WHERE type='reminder'`，搭配 `INSERT OR IGNORE`，由資料庫保證同一人同一活動只會有一則提醒，因此背景排程重複執行也不會重複發送。
+- `events.poster` 存的是海報的網址路徑：上傳的為 `/uploads/poster-{活動id}-{16 位隨機十六進位}.{jpg|png|webp}`，Seed 的為 `/posters/*.svg`；沒有海報為 `NULL`。圖片檔本身放在檔案系統，不存進資料庫。
+- 舊版資料庫沒有 `poster` 欄位時，啟動會自動 `ALTER TABLE` 補上。
 - 既有的 `data/app.db` 啟動時會自動補建新資料表（`CREATE TABLE IF NOT EXISTS`），但不會補 Seed Data；要看到完整 Demo 資料請刪除 `data/` 後重啟。
 
 - 時間以 `YYYY-MM-DDTHH:MM` 字串存放（本機時間），字串可直接比較大小。
@@ -85,6 +89,9 @@ Seed 帳號共用同一組密碼雜湊以加快啟動；一般註冊的帳號各
 | GET | `/api/notifications` | 登入 | 最近 50 則通知與未讀數 |
 | POST | `/api/notifications/read` | 登入 | 全部標示為已讀 |
 | POST | `/api/admin/events` | 管理員 | 新增活動 |
+| PUT | `/api/admin/events/{id}/poster` | 管理員 | 上傳 / 更換海報。請求內容直接是圖片的原始位元組（不是 multipart），回傳更新後的活動 |
+| DELETE | `/api/admin/events/{id}/poster` | 管理員 | 移除海報 |
+| GET | `/uploads/{檔名}` | 公開 | 取得上傳的海報（不在 `/api/` 底下） |
 | GET | `/api/admin/events/{id}/registrations` | 管理員 | 活動、報名名單與候補名單 |
 | GET | `/api/admin/dashboard` | 管理員 | 儀表板資料：`totals`、`status`、`events`（含 `fill_rate`）、`popular`（熱門活動與佔比）、`upcoming`、`recent` |
 | POST | `/api/admin/send-reminders` | 管理員 | 立即檢查並發送活動前一天提醒，回傳 `sent` 數量 |
@@ -121,7 +128,7 @@ Seed 帳號共用同一組密碼雜湊以加快啟動；一般註冊的帳號各
 | `#/notifications` | 通知 | 未讀以「新」標示；開啟頁面後標示全部已讀 |
 | `#/admin/dashboard` | 儀表板 | 管理員登入後的預設頁；統計卡片、動態長條圖、熱門活動圓餅圖、即將舉行、最近報名、提醒按鈕（細節見下方「儀表板圖表」） |
 | `#/admin` | 後台管理 | 左側新增活動表單，右側活動列表 |
-| `#/admin/event/{id}` | 報名名單 | 報名名單與候補名單 |
+| `#/admin/event/{id}` | 報名名單 | 活動海報管理（上傳 / 更換 / 移除）、報名名單、候補名單 |
 
 - 導覽列依角色顯示不同項目（學生：我的報名、通知；管理員：儀表板、後台管理）；後台頁面在前端也檢查角色（真正的權限在後端）。
 - 每次換頁會先呼叫 `/api/me` 同步登入狀態與未讀數；另每 30 秒輪詢一次，有新通知時更新導覽列徽章並顯示提示。
@@ -129,6 +136,22 @@ Seed 帳號共用同一組密碼雜湊以加快啟動；一般註冊的帳號各
 - 按鈕送出期間停用，避免連點；報名成功或失敗後都重新載入最新狀態。
 - RWD：卡片網格最小寬 290px；後台在 800px 以下改為單欄；名單表格可橫向捲動。
 - 設有 CSP（`default-src 'self'`），因此前端不使用 inline script / inline style。
+
+### 海報上傳
+
+- **傳輸**：前端用 `fetch(PUT, body: File)` 直接送檔案內容，`Content-Type` 為圖片類型。不用 multipart，因為 Python 3.13 已移除標準函式庫的 `cgi`，自己解析 multipart 容易出錯。新增活動時先 `POST` 建立活動，成功後再 `PUT` 海報，兩步合在同一次表單送出。
+- **後端驗證**（`h_admin_set_poster`）：管理員 → 內容長度 1 B 到 5 MB → 依檔頭位元組判斷格式（JPEG `FF D8 FF`、PNG `89 50 4E 47…`、WebP `RIFF…WEBP`），不信任 Content-Type 與檔名 → 活動存在。超過 5 MB 時，後端會把請求內容讀掉（最多 20 MB）再回 413，避免瀏覽器只看到「連線中斷」。
+- **儲存**：寫入 `data/uploads/`，檔名由伺服器產生（`poster-{id}-{隨機}.{ext}`）。每次上傳都是新檔名，所以更換海報不會被瀏覽器快取舊圖，而且 `/uploads/` 可以放心設定 24 小時快取。舊檔在資料庫更新成功後刪除；只會刪 `/uploads/` 底下符合檔名格式的檔案，不會刪到隨專案附的範例海報。
+- **提供檔案**（`handle_upload`）：檔名必須完全符合 `poster-\d+-[0-9a-f]{16}\.(jpg|png|webp)`，否則一律 404，所以 `../`、編碼過的路徑、`app.db` 都讀不到。回應的 Content-Type 由副檔名決定，並帶 `X-Content-Type-Options: nosniff`。
+- **不收 SVG**：SVG 可以夾帶 script，使用者上傳的 SVG 若被直接開啟會有 XSS 風險。專案自己附的範例 SVG 是受信任的靜態檔，只當作 `<img>` 使用。
+- **CSP**：`img-src` 加入 `blob:`，供新增活動表單在上傳前預覽所選圖片。
+
+### 海報顯示
+
+- 卡片：16:10 的區塊，背景放同一張圖（`object-fit: cover`、模糊放大），前景放原圖（`object-fit: contain`）。任何比例的海報都能完整看到，也不會留下難看的空白。
+- 詳情頁：電腦版為左（海報，最寬 360px）右（資訊）兩欄，800px 以下海報移到最上方。海報圖片自然高度、不裁切，點擊在新分頁開啟原圖。
+- 沒有海報：依 `活動 id % 6` 選用 6 種漸層底色的預設圖樣。
+- 所有圖片網址與替代文字都經過 `esc()` 跳脫。
 
 ### 儀表板圖表
 
@@ -153,5 +176,7 @@ Seed 帳號共用同一組密碼雜湊以加快啟動；一般註冊的帳號各
 - 未做登入失敗次數限制、CSRF token（以 SameSite Cookie 與僅接受 JSON 作為基本防護）。
 - Session 存於記憶體，重啟後需重新登入。
 - 無活動編輯、刪除與分頁功能。
+- 海報不會縮圖或壓縮：5 MB 的圖片會原樣傳給每位訪客，列表頁因此可能較慢（卡片圖片有 `loading="lazy"`）。不驗證圖片尺寸，也不檢查圖片內容是否完整。
+- 上傳 API 沒有速率限制；只有管理員能呼叫，且 Demo 只綁定本機。
 - 通知只有站內通知，沒有 Email / 簡訊；通知與儀表板都靠輪詢更新（通知 30 秒、儀表板 5 秒），不是 WebSocket 即時推播。
 - 提醒排程在伺服器程序內執行，伺服器沒開就不會發送（重新啟動後會補發，因為條件是「24 小時內開始」）。

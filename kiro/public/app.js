@@ -36,11 +36,12 @@
   }
 
   async function api(path, { method = 'GET', body } = {}) {
+    const isFile = body instanceof Blob;  // 上傳圖片時直接送檔案內容，其餘送 JSON
     const res = await fetch('/api' + path, {
       method,
       credentials: 'same-origin',
-      headers: body ? { 'Content-Type': 'application/json' } : {},
-      body: body ? JSON.stringify(body) : undefined,
+      headers: body ? { 'Content-Type': isFile ? body.type : 'application/json' } : {},
+      body: body ? (isFile ? body : JSON.stringify(body)) : undefined,
     });
     let data = null;
     try { data = await res.json(); } catch { /* 非 JSON 回應 */ }
@@ -69,11 +70,29 @@
       <progress max="${ev.capacity}" value="${Math.min(ev.registered_count, ev.capacity)}"></progress>
     </div>`;
 
+  // 卡片上的海報：背景放模糊放大的同一張圖，前景完整顯示，任何比例的海報都不會被裁掉文字
+  const posterHtml = (ev) => (ev.poster_url
+    ? `<div class="poster">
+         <img class="poster-bg" src="${esc(ev.poster_url)}" alt="" aria-hidden="true" loading="lazy">
+         <img class="poster-fg" src="${esc(ev.poster_url)}" alt="${esc(ev.title)} 海報" loading="lazy">
+       </div>`
+    : `<div class="poster poster-empty" data-c="${ev.id % 6}" aria-hidden="true"><span>🎟️</span></div>`);
+
+  const POSTER_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+  const POSTER_MAX = 5 * 1024 * 1024;
+  function checkPosterFile(file) {
+    if (!POSTER_TYPES.includes(file.type)) return '海報只接受 JPG、PNG 或 WebP 圖片';
+    if (file.size > POSTER_MAX) return '海報檔案太大，上限 5 MB';
+    return '';
+  }
+  const uploadPoster = (eventId, file) => api(`/admin/events/${eventId}/poster`, { method: 'PUT', body: file });
+
   const badge = (state) => `<span class="badge ${state}">${STATE[state]}</span>`;
 
   function eventCard(ev) {
     return `
       <a class="card" href="#/event/${ev.id}">
+        ${posterHtml(ev)}
         <div class="card-title"><h3>${esc(ev.title)}</h3>${badge(ev.state)}</div>
         <ul class="meta">
           <li>🕒 ${fmt(ev.start_time)}</li>
@@ -152,6 +171,10 @@
     app.innerHTML = `
       <a class="back" href="#/">← 返回活動列表</a>
       <article class="card detail">
+       <div class="detail-layout${ev.poster_url ? ' with-poster' : ''}">
+        ${ev.poster_url ? `<a class="detail-poster" href="${esc(ev.poster_url)}" target="_blank" rel="noopener" title="點擊以原尺寸開啟海報">
+            <img src="${esc(ev.poster_url)}" alt="${esc(ev.title)} 海報"></a>` : ''}
+        <div class="detail-body">
         <div class="detail-head"><h1>${esc(ev.title)}</h1>${badge(ev.state)}</div>
         <div class="info-grid">
           <div class="info-item"><small>活動時間</small>${fmt(ev.start_time)}</div>
@@ -166,6 +189,8 @@
         <div class="actions">${actionHtml(ev)}</div>
         ${me && me.role === 'user' && (ev.state === 'full' || ev.state === 'waitlisted')
           ? '<p class="note">名額已滿。有人取消報名時，系統會依候補順序自動遞補，並傳送通知給你。</p>' : ''}
+        </div>
+       </div>
       </article>`;
 
     const joinWait = document.getElementById('waitlist-btn');
@@ -640,6 +665,11 @@
               <div class="field"><label for="capacity">名額上限</label><input id="capacity" type="number" min="1" max="10000" value="30" required></div>
             </div>
             <div class="field"><label for="description">簡介</label><textarea id="description" rows="4" maxlength="2000"></textarea></div>
+            <div class="field">
+              <label for="poster">活動海報（選填，JPG / PNG / WebP，5 MB 以內）</label>
+              <input id="poster" type="file" accept="image/jpeg,image/png,image/webp">
+              <img id="poster-preview" class="poster-preview hidden" alt="海報預覽">
+            </div>
             <div class="form-msg" id="msg"></div>
             <button class="btn primary" type="submit">建立活動</button>
           </form>
@@ -662,6 +692,25 @@
       </div>`;
 
     const form = document.getElementById('event-form');
+    const posterInput = form.elements.poster;
+    const preview = document.getElementById('poster-preview');
+    posterInput.addEventListener('change', () => {
+      const msg = document.getElementById('msg');
+      msg.textContent = '';
+      if (preview.src.startsWith('blob:')) URL.revokeObjectURL(preview.src);
+      const file = posterInput.files[0];
+      const problem = file ? checkPosterFile(file) : '';
+      if (!file || problem) {
+        msg.textContent = problem;
+        if (problem) posterInput.value = '';
+        preview.removeAttribute('src');
+        preview.classList.add('hidden');
+        return;
+      }
+      preview.src = URL.createObjectURL(file);
+      preview.classList.remove('hidden');
+    });
+
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const msg = document.getElementById('msg');
@@ -669,7 +718,10 @@
       const btn = form.querySelector('button[type=submit]');
       btn.disabled = true;
       try {
-        await api('/admin/events', {
+        const file = posterInput.files[0];
+        const problem = file ? checkPosterFile(file) : '';
+        if (problem) throw new Error(problem);
+        const { event: created } = await api('/admin/events', {
           method: 'POST',
           body: {
             title: form.elements.title.value,
@@ -680,7 +732,16 @@
             description: form.elements.description.value,
           },
         });
-        toast('活動已建立');
+        if (file) {
+          try {
+            await uploadPoster(created.id, file);
+            toast('活動已建立，海報已上傳');
+          } catch (upErr) {
+            toast(`活動已建立，但海報上傳失敗：${upErr.message}（可到該活動的名單頁重新上傳）`, true);
+          }
+        } else {
+          toast('活動已建立');
+        }
         route();
       } catch (err) {
         msg.textContent = err.message;
@@ -704,6 +765,20 @@
           <div class="info-item"><small>報名截止</small>${fmt(ev.deadline)}</div>
         </div>
         ${quotaHtml(ev)}
+        <h2>活動海報</h2>
+        <div class="poster-admin">
+          ${ev.poster_url
+            ? `<a href="${esc(ev.poster_url)}" target="_blank" rel="noopener"><img class="poster-thumb" src="${esc(ev.poster_url)}" alt="${esc(ev.title)} 海報"></a>`
+            : '<div class="poster-thumb poster-empty" data-c="' + (ev.id % 6) + '" aria-hidden="true"><span>🎟️</span></div>'}
+          <div class="poster-actions">
+            <p class="muted">${ev.poster_url ? '已設定海報。上傳新圖片會取代目前的海報。' : '尚未設定海報，活動卡片會顯示預設圖樣。'}<br>格式：JPG、PNG、WebP，5 MB 以內。</p>
+            <input id="poster-input" class="hidden" type="file" accept="image/jpeg,image/png,image/webp">
+            <div class="actions">
+              <button class="btn primary small" id="poster-upload" type="button">${ev.poster_url ? '更換海報' : '上傳海報'}</button>
+              ${ev.poster_url ? '<button class="btn danger small" id="poster-remove" type="button">移除海報</button>' : ''}
+            </div>
+          </div>
+        </div>
         <h2>報名名單（${registrations.length} 人）</h2>
         ${registrations.length ? `
           <div class="table-wrap"><table>
@@ -721,6 +796,30 @@
             </tbody>
           </table></div>` : '<div class="empty">目前沒有人候補。</div>'}
       </article>`;
+
+    const pickBtn = document.getElementById('poster-upload');
+    const fileInput = document.getElementById('poster-input');
+    pickBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      const problem = checkPosterFile(file);
+      if (problem) { toast(problem, true); fileInput.value = ''; return; }
+      guarded(pickBtn, async () => {
+        await uploadPoster(ev.id, file);
+        toast('海報已更新');
+        route();
+      });
+    });
+    const removeBtn = document.getElementById('poster-remove');
+    if (removeBtn) removeBtn.addEventListener('click', () => {
+      if (!confirm('確定要移除這張海報嗎？')) return;
+      guarded(removeBtn, async () => {
+        await api(`/admin/events/${ev.id}/poster`, { method: 'DELETE' });
+        toast('海報已移除');
+        route();
+      });
+    });
   }
 
   // ---------- 路由 ----------

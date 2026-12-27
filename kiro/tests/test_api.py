@@ -1,6 +1,7 @@
 """API 整合測試：以暫存資料庫啟動真正的伺服器後，用 HTTP 驗證核心流程。
 執行：py -m unittest discover -s tests -v
 """
+import base64
 import http.client
 import json
 import os
@@ -18,6 +19,12 @@ os.environ["EVENT_DB_PATH"] = os.path.join(_tmp.name, "test.db")
 
 import db  # noqa: E402
 import server  # noqa: E402
+
+
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 32
 
 
 class Client:
@@ -46,6 +53,19 @@ class Client:
         except ValueError:
             data = raw
         return res.status, data
+
+    def call_raw(self, method, path, data=None, ctype="image/png"):
+        """送出非 JSON 內容（上傳圖片）或取得原始回應；回傳 (狀態碼, Content-Type, 內容)。"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        headers = {"Content-Type": ctype}
+        if self.sid:
+            headers["Cookie"] = f"sid={self.sid}"
+        conn.request(method, path, data, headers)
+        res = conn.getresponse()
+        body = res.read()
+        ctype_out = res.getheader("Content-Type")
+        conn.close()
+        return res.status, ctype_out, body
 
     def login(self, email, password="1234"):
         status, _ = self.call("POST", "/api/login", {"email": email, "password": password})
@@ -276,6 +296,66 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(len(data["waitlist"]), 15)
         self.assertEqual((data["waitlist"][0]["name"], data["waitlist"][0]["position"]), ("測試學生", 1))
         self.assertEqual([w["position"] for w in data["waitlist"]], list(range(1, 16)))
+
+    # ---------- 海報上傳 ----------
+
+    def test_poster_upload_replace_delete(self):
+        eid = self.make_event(5, title="海報測試")
+        admin, student, anon = self.client("admin@test.com"), self.client("student@test.com"), self.client()
+        self.assertEqual(anon.call_raw("PUT", f"/api/admin/events/{eid}/poster", PNG)[0], 401)
+        self.assertEqual(student.call_raw("PUT", f"/api/admin/events/{eid}/poster", PNG)[0], 403)
+        self.assertEqual(student.call("DELETE", f"/api/admin/events/{eid}/poster")[0], 403)
+
+        status, _, body = admin.call_raw("PUT", f"/api/admin/events/{eid}/poster", PNG)
+        self.assertEqual(status, 200)
+        url = json.loads(body)["event"]["poster_url"]
+        self.assertRegex(url, rf"^/uploads/poster-{eid}-[0-9a-f]{{16}}\.png$")
+        status, ctype, served = anon.call_raw("GET", url)  # 任何人都能看海報
+        self.assertEqual((status, ctype, served), (200, "image/png", PNG))
+        self.assertEqual(self.events(anon)["海報測試"]["poster_url"], url)
+        old_file = os.path.join(server.UPLOAD_DIR, url.rsplit("/", 1)[1])
+        self.assertTrue(os.path.isfile(old_file))
+
+        # 更換成 JPEG：新網址，舊檔被刪除
+        status, _, body = admin.call_raw("PUT", f"/api/admin/events/{eid}/poster", JPEG, "image/jpeg")
+        new_url = json.loads(body)["event"]["poster_url"]
+        self.assertTrue(new_url.endswith(".jpg") and new_url != url)
+        self.assertFalse(os.path.exists(old_file))
+        self.assertEqual(anon.call_raw("GET", url)[0], 404)
+        self.assertEqual(anon.call_raw("GET", new_url)[:2], (200, "image/jpeg"))
+        self.assertEqual(admin.call_raw("PUT", f"/api/admin/events/{eid}/poster", WEBP, "image/webp")[0], 200)
+
+        status, data = admin.call("DELETE", f"/api/admin/events/{eid}/poster")
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["event"]["poster_url"])
+        self.assertEqual(os.listdir(server.UPLOAD_DIR).count(new_url.rsplit("/", 1)[1]), 0)
+        self.assertFalse([f for f in os.listdir(server.UPLOAD_DIR) if f.startswith(f"poster-{eid}-")])
+
+    def test_poster_upload_validation(self):
+        eid = self.make_event(5)
+        admin = self.client("admin@test.com")
+        put = lambda data, ctype="image/png": admin.call_raw("PUT", f"/api/admin/events/{eid}/poster", data, ctype)
+        self.assertEqual(put(b"<script>alert(1)</script>", "image/png")[0], 400)  # 副檔名與 Content-Type 都不可信，只看檔案內容
+        self.assertEqual(put(b"GIF89a" + b"\x00" * 20, "image/gif")[0], 400)
+        self.assertEqual(put(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>", "image/svg+xml")[0], 400)  # 不收 SVG
+        self.assertEqual(put(b"")[0], 400)
+        status, _, body = put(PNG + b"\x00" * (5 * 1024 * 1024))
+        self.assertEqual(status, 413)
+        self.assertEqual(admin.call_raw("PUT", "/api/admin/events/999999/poster", PNG)[0], 404)
+        self.assertEqual(admin.call("DELETE", "/api/admin/events/999999/poster")[0], 404)
+        # 上傳失敗後活動不應有海報
+        self.assertIsNone(admin.call("GET", f"/api/events/{eid}")[1]["event"]["poster_url"])
+
+    def test_seed_events_have_posters_and_uploads_are_safe(self):
+        c = self.client()
+        for title in ("資工系迎新茶會", "AI 工作坊：用 Python 做出第一個模型", "校園路跑嘉年華", "社團博覽會"):
+            url = self.events(c)[title]["poster_url"]
+            self.assertTrue(url.startswith("/posters/"), title)
+            status, ctype, _ = c.call_raw("GET", url)
+            self.assertEqual((status, ctype), (200, "image/svg+xml"))
+        for path in ("/uploads/../server.py", "/uploads/..%2fdb.py", "/uploads/poster-1-0000000000000000.png",
+                     "/uploads/app.db", "/uploads/"):
+            self.assertEqual(c.call_raw("GET", path)[0], 404, path)
 
     def test_static_files_and_path_traversal(self):
         c = self.client()

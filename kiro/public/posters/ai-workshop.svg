@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" font-family="'Noto Sans TC','Microsoft JhengHei','PingFang TC',sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f172a"/><stop offset=".6" stop-color="#1e3a8a"/><stop offset="1" stop-color="#4f46e5"/></linearGradient>
+  </defs>
+  <rect width="1280" height="800" fill="url(#bg)"/>
+  <g stroke="#38bdf8" stroke-width="3" opacity=".55" fill="none">
+    <path d="M820 150L980 260L820 370L980 480L820 590"/>
+    <path d="M980 260L1140 150M980 480L1140 370M980 480L1140 590M980 260L1140 370"/>
+  </g>
+  <g fill="#0f172a" stroke="#38bdf8" stroke-width="5">
+    <circle cx="820" cy="150" r="30"/><circle cx="820" cy="370" r="30"/><circle cx="820" cy="590" r="30"/>
+    <circle cx="980" cy="260" r="30"/><circle cx="980" cy="480" r="30"/>
+    <circle cx="1140" cy="150" r="30"/><circle cx="1140" cy="370" r="30"/><circle cx="1140" cy="590" r="30"/>
+  </g>
+  <text x="90" y="200" font-size="40" fill="#7dd3fc" letter-spacing="8">AI WORKSHOP</text>
+  <text x="90" y="350" font-size="112" font-weight="700" fill="#fff">AI 工作坊</text>
+  <text x="90" y="450" font-size="52" fill="#e0e7ff">用 Python 做出第一個模型</text>
+  <g font-family="Consolas,'Courier New',monospace" font-size="34" fill="#a5b4fc">
+    <text x="90" y="560">&gt;&gt;&gt; model.fit(X, y)</text>
+    <text x="90" y="615">&gt;&gt;&gt; model.score(X_test, y_test)</text>
+  </g>
+  <rect x="90" y="670" width="360" height="70" rx="35" fill="#38bdf8"/>
+  <text x="270" y="718" font-size="34" font-weight="700" fill="#0f172a" text-anchor="middle">請自備筆電 · 名額有限</text>
+</svg>

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" font-family="'Noto Sans TC','Microsoft JhengHei','PingFang TC',sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff9a8b"/><stop offset=".55" stop-color="#ff6a88"/><stop offset="1" stop-color="#c471f5"/></linearGradient>
+  </defs>
+  <rect width="1280" height="800" fill="url(#bg)"/>
+  <circle cx="1080" cy="170" r="210" fill="#fff" opacity=".13"/>
+  <circle cx="1180" cy="640" r="140" fill="#fff" opacity=".12"/>
+  <circle cx="120" cy="700" r="170" fill="#fff" opacity=".1"/>
+  <g transform="translate(940 330)" fill="none" stroke="#fff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 40h250v110a110 110 0 0 1-110 110h-30A110 110 0 0 1 0 150z"/>
+    <path d="M250 70h40a50 50 0 0 1 0 100h-45"/>
+    <path d="M70-10c-20-30 20-40 0-70M130-10c-20-30 20-40 0-70M190-10c-20-30 20-40 0-70" opacity=".8"/>
+  </g>
+  <text x="90" y="250" font-size="40" fill="#fff" opacity=".9" letter-spacing="8">WELCOME PARTY</text>
+  <text x="90" y="400" font-size="128" font-weight="700" fill="#fff">資工系</text>
+  <text x="90" y="540" font-size="128" font-weight="700" fill="#fff">迎新茶會</text>
+  <rect x="90" y="600" width="330" height="72" rx="36" fill="#fff"/>
+  <text x="255" y="650" font-size="36" font-weight="700" fill="#e0457b" text-anchor="middle">茶點 · 遊戲 · 抽獎</text>
+</svg>
