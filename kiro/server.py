@@ -499,6 +499,21 @@ def h_admin_dashboard(ctx):
     status = {"open": 0, "full": 0, "closed": 0}
     for ev in events:
         status[ev["state"]] += 1
+    # 熱門活動：尚未開始的活動，以「熱度 = 已報名 + 候補」排名；只列前 6 名，其餘合併為「其他」
+    upcoming_events = [e for e in events if e["start_time"] > now]
+    for e in upcoming_events:
+        e["heat"] = e["registered_count"] + e["waitlist_count"]
+    ranked = sorted((e for e in upcoming_events if e["heat"] > 0), key=lambda e: (-e["heat"], e["start_time"]))
+    heat_total = sum(e["heat"] for e in ranked)
+    popular = [
+        {"id": e["id"], "title": e["title"], "registered_count": e["registered_count"],
+         "waitlist_count": e["waitlist_count"], "heat": e["heat"], "share": e["heat"] / heat_total}
+        for e in ranked[:6]
+    ]
+    if len(ranked) > 6:
+        rest = sum(e["heat"] for e in ranked[6:])
+        popular.append({"id": None, "title": "其他", "registered_count": None, "waitlist_count": None,
+                        "heat": rest, "share": rest / heat_total})
     recent = conn.execute(
         "SELECT u.name, e.id AS event_id, e.title, r.created_at FROM registrations r "
         "JOIN users u ON u.id = r.user_id JOIN events e ON e.id = r.event_id "
@@ -517,7 +532,8 @@ def h_admin_dashboard(ctx):
         },
         "status": status,
         "events": events,
-        "upcoming": [e for e in events if e["start_time"] > now][:5],
+        "popular": {"total": heat_total, "items": popular},
+        "upcoming": upcoming_events[:5],
         "recent": [
             {"name": r["name"], "event_id": r["event_id"], "title": r["title"], "registered_at": r["created_at"]}
             for r in recent

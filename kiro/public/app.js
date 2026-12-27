@@ -390,70 +390,230 @@
     return true;
   }
 
+  // ---------- 頁面：儀表板（每 5 秒自動更新，圖表帶動畫）----------
+  const PALETTE = ['#4f46e5', '#06b6d4', '#f59e0b', '#ec4899', '#10b981', '#8b5cf6', '#ef4444', '#0ea5e9'];
+  const colorOf = (id) => (id == null ? '#94a3b8' : PALETTE[id % PALETTE.length]);
+  const PIE_C = 2 * Math.PI * 40;  // 圓餅圖（甜甜圈）半徑 40 的周長
+  const LIVE_MS = 5000;
+  let live = null;                 // 目前儀表板的即時更新狀態；離開頁面時清除
+
+  function stopLive() {
+    if (live) { clearInterval(live.timer); live.stopped = true; live = null; }
+  }
+
+  // 在 ms 毫秒內，把 0 → 1 的進度（含緩動）交給 onFrame；回傳的物件可用 cancel 中止
+  function tween(ms, onFrame) {
+    const token = { cancel: false };
+    const t0 = performance.now();
+    const step = (now) => {
+      if (token.cancel) return;
+      const k = Math.min((now - t0) / ms, 1);
+      onFrame(1 - Math.pow(1 - k, 3));
+      if (k < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+    return token;
+  }
+
+  // 數字由舊值滾動到新值
+  function setNumber(el, to) {
+    const from = Number(el.dataset.v ?? 0);
+    el.dataset.v = to;
+    if (el._tw) el._tw.cancel = true;
+    if (from === to) { el.textContent = to; return; }
+    el._tw = tween(700, (k) => { el.textContent = Math.round(from + (to - from) * k); });
+  }
+
+  function updateColumns(box, events) {
+    const key = events.map((e) => e.id).join(',');
+    if (live.colKey !== key) {  // 活動清單改變才重建；否則只更新數值，讓長條平滑變化
+      box.innerHTML = events.map((ev) => `
+        <div class="col-group" data-id="${ev.id}">
+          <div class="col-track">
+            <div class="col"><span class="val"></span><div class="bar cap"></div></div>
+            <div class="col"><span class="val"></span><div class="bar reg"></div></div>
+            <div class="col"><span class="val"></span><div class="bar wait"></div></div>
+          </div>
+          <a class="col-label" href="#/admin/event/${ev.id}"><strong>${esc(ev.title)}</strong><small></small></a>
+        </div>`).join('');
+      void box.offsetHeight;  // 先讓瀏覽器以高度 0 渲染一次，之後設定高度才會有動畫
+      live.colKey = key;
+    }
+    const max = Math.max(1, ...events.map((e) => Math.max(e.capacity, e.waitlist_count)));
+    const LABELS = ['名額上限', '已報名', '候補'];
+    events.forEach((ev) => {
+      const g = box.querySelector(`[data-id="${ev.id}"]`);
+      const vals = [ev.capacity, ev.registered_count, ev.waitlist_count];
+      g.querySelectorAll('.col').forEach((col, i) => {
+        col.querySelector('.val').textContent = vals[i];
+        col.title = `${ev.title}　${LABELS[i]}：${vals[i]}`;
+        col.querySelector('.bar').style.height = `${(vals[i] / max) * 100}%`;
+      });
+      g.querySelector('small').textContent = `${ev.registered_count} / ${ev.capacity}（${ev.fill_rate}%）`;
+    });
+  }
+
+  function updatePie(svg, items) {
+    const slices = items.slice().sort((a, b) => (a.id ?? Infinity) - (b.id ?? Infinity));  // 固定順序，排名變動時扇形不會亂跳
+    const key = slices.map((s) => String(s.id)).join(',');
+    const pie = live.pie;
+    if (pie.key !== key) {
+      svg.innerHTML = '<circle cx="60" cy="60" r="40" fill="none" stroke="#e5e7eb" stroke-width="20"></circle>' +
+        slices.map((s) => `<circle data-key="${s.id}" cx="60" cy="60" r="40" fill="none" stroke="${colorOf(s.id)}"
+          stroke-width="20" transform="rotate(-90 60 60)" stroke-dasharray="0 ${PIE_C}"><title></title></circle>`).join('');
+      pie.key = key;
+      pie.cur = {};
+      pie.els = {};
+      slices.forEach((s) => { pie.cur[s.id] = 0; pie.els[s.id] = svg.querySelector(`[data-key="${s.id}"]`); });
+    }
+    slices.forEach((s) => {
+      pie.els[s.id].querySelector('title').textContent =
+        `${s.title}：熱度 ${s.heat}（${Math.round(s.share * 1000) / 10}%）`;
+    });
+    const from = { ...pie.cur };
+    if (pie.token) pie.token.cancel = true;
+    pie.token = tween(800, (k) => {
+      let acc = 0;
+      slices.forEach((s) => {
+        const v = from[s.id] + (s.share - from[s.id]) * k;
+        pie.cur[s.id] = v;
+        const len = v * PIE_C;
+        pie.els[s.id].setAttribute('stroke-dasharray', `${len} ${PIE_C - len}`);
+        pie.els[s.id].setAttribute('stroke-dashoffset', String(-acc * PIE_C));
+        acc += v;
+      });
+    });
+  }
+
+  function updateDashboard(d) {
+    const t = d.totals;
+    const seatRate = t.seats ? Math.round((t.registrations * 100) / t.seats) : 0;
+    const q = (sel) => app.querySelector(sel);
+    setNumber(q('[data-stat="events"]'), t.events);
+    setNumber(q('[data-stat="students"]'), t.students);
+    setNumber(q('[data-stat="registrations"]'), t.registrations);
+    setNumber(q('[data-stat="waitlist"]'), t.waitlist);
+    q('[data-sub="events"]').textContent = `可報名 ${d.status.open}・額滿 ${d.status.full}・截止 ${d.status.closed}`;
+    q('[data-sub="registrations"]').textContent = `佔總名額 ${t.seats} 席的 ${seatRate}%`;
+    q('#reminders-sent').textContent = t.reminders_sent;
+
+    updateColumns(q('#columns'), d.events);
+
+    // 熱門活動：圓餅圖 + 排行
+    const items = d.popular.items;
+    const empty = !items.length;
+    q('#pie-box').classList.toggle('hidden', empty);
+    q('#pie-empty').classList.toggle('hidden', !empty);
+    if (!empty) {
+      updatePie(q('#pie'), items);
+      setNumber(q('#pie-total'), d.popular.total);
+      const MEDAL = ['🥇', '🥈', '🥉'];
+      q('#rank').innerHTML = items.map((s, i) => `
+        <li>
+          <span class="swatch" data-color="${colorOf(s.id)}"></span>
+          <span class="rank-name">${s.id == null ? '' : `<span class="rank-no">${MEDAL[i] || i + 1}</span>`}${s.id == null
+            ? esc(s.title) : `<a href="#/admin/event/${s.id}">${esc(s.title)}</a>`}${i === 0 && s.id != null ? ' <span class="badge open">🔥 最熱門</span>' : ''}</span>
+          <span class="rank-val"><strong>${s.heat}</strong><small>${Math.round(s.share * 1000) / 10}%</small></span>
+        </li>`).join('');
+      q('#rank').querySelectorAll('.swatch').forEach((el) => { el.style.background = el.dataset.color; });
+    } else {
+      q('#rank').innerHTML = '';
+    }
+
+    q('#upcoming').innerHTML = d.upcoming.map((ev) => `
+      <a class="item" href="#/admin/event/${ev.id}">
+        <div class="item-main"><strong>${esc(ev.title)}</strong><span>🕒 ${fmt(ev.start_time)}</span></div>
+        <span>${ev.registered_count} / ${ev.capacity}</span>
+      </a>`).join('') || '<span class="muted">沒有即將舉行的活動</span>';
+    q('#recent').innerHTML = d.recent.map((r) => `
+      <a class="item" href="#/admin/event/${r.event_id}">
+        <div class="item-main"><strong>${esc(r.name)}</strong><span>${esc(r.title)}</span></div>
+        <small>${fmt(r.registered_at)}</small>
+      </a>`).join('') || '<span class="muted">尚無報名紀錄</span>';
+  }
+
   async function pageDashboard(alive) {
     if (!requireAdmin()) return;
     app.innerHTML = '<div class="empty">載入中…</div>';
-    const d = await api('/admin/dashboard');
+    const first = await api('/admin/dashboard');
     if (!alive()) return;
-    const t = d.totals;
-    const stat = (num, label, sub = '') =>
-      `<div class="card stat"><div class="stat-num">${num}</div><div class="stat-label">${label}</div><small>${sub}</small></div>`;
-    const seatRate = t.seats ? Math.round((t.registrations * 100) / t.seats) : 0;
 
     app.innerHTML = `
-      <div class="page-head"><h1>儀表板</h1><p>活動報名狀況總覽。</p></div>
+      <div class="page-head">
+        <h1>儀表板</h1>
+        <p><span class="live-dot" id="live-dot"></span><span id="live-status">即時更新中</span></p>
+      </div>
       <div class="stats">
-        ${stat(t.events, '活動數', `可報名 ${d.status.open}・額滿 ${d.status.full}・截止 ${d.status.closed}`)}
-        ${stat(t.students, '學生帳號數')}
-        ${stat(t.registrations, '目前報名人次', `佔總名額 ${t.seats} 席的 ${seatRate}%`)}
-        ${stat(t.waitlist, '候補人數')}
+        <div class="card stat"><div class="stat-num" data-stat="events">0</div><div class="stat-label">活動數</div><small data-sub="events"></small></div>
+        <div class="card stat"><div class="stat-num" data-stat="students">0</div><div class="stat-label">學生帳號數</div><small></small></div>
+        <div class="card stat"><div class="stat-num" data-stat="registrations">0</div><div class="stat-label">目前報名人次</div><small data-sub="registrations"></small></div>
+        <div class="card stat"><div class="stat-num" data-stat="waitlist">0</div><div class="stat-label">候補人數</div><small></small></div>
       </div>
       <div class="two-col wide">
         <section class="card">
-          <h2>各活動報名率</h2>
-          <div class="bars">${d.events.map((ev) => `
-            <a class="bar-row" href="#/admin/event/${ev.id}">
-              <div class="bar-head">
-                <strong>${esc(ev.title)}</strong>
-                ${badge(ev.state)}
-              </div>
-              <progress max="100" value="${Math.min(ev.fill_rate, 100)}"></progress>
-              <small>${ev.registered_count} / ${ev.capacity} 人（${ev.fill_rate}%）${ev.waitlist_count ? `・候補 ${ev.waitlist_count} 人` : ''}</small>
-            </a>`).join('') || '<div class="empty">尚無活動</div>'}
+          <h2>各活動名額與報名數據</h2>
+          <div class="legend">
+            <span><i class="sw cap"></i>名額上限</span><span><i class="sw reg"></i>已報名</span><span><i class="sw wait"></i>候補</span>
           </div>
+          <div class="columns" id="columns"></div>
         </section>
-        <div class="stack">
-          <section class="card">
-            <h2>即將舉行</h2>
-            <div class="list">${d.upcoming.map((ev) => `
-              <a class="item" href="#/admin/event/${ev.id}">
-                <div class="item-main"><strong>${esc(ev.title)}</strong><span>🕒 ${fmt(ev.start_time)}</span></div>
-                <span>${ev.registered_count} / ${ev.capacity}</span>
-              </a>`).join('') || '<span class="muted">沒有即將舉行的活動</span>'}
+        <section class="card">
+          <h2>🔥 當前熱門活動</h2>
+          <div class="pie-box" id="pie-box">
+            <div class="pie">
+              <svg id="pie" viewBox="0 0 120 120" role="img" aria-label="熱門活動圓餅圖"></svg>
+              <div class="pie-center"><strong id="pie-total" data-v="0">0</strong><small>總熱度</small></div>
             </div>
-          </section>
-          <section class="card">
-            <h2>最近報名</h2>
-            <div class="list">${d.recent.map((r) => `
-              <a class="item" href="#/admin/event/${r.event_id}">
-                <div class="item-main"><strong>${esc(r.name)}</strong><span>${esc(r.title)}</span></div>
-                <small>${fmt(r.registered_at)}</small>
-              </a>`).join('') || '<span class="muted">尚無報名紀錄</span>'}
-            </div>
-          </section>
-          <section class="card">
-            <h2>活動前一天提醒</h2>
-            <p class="muted">系統每分鐘自動檢查，對 24 小時內開始的活動，通知所有已報名學生（每人每活動只通知一次）。已發送 <strong>${t.reminders_sent}</strong> 則。</p>
-            <button class="btn primary" id="remind-btn" type="button">立即檢查並發送提醒</button>
-          </section>
-        </div>
+          </div>
+          <div class="muted hidden" id="pie-empty">目前沒有尚未開始且有人報名的活動。</div>
+          <ol class="rank" id="rank"></ol>
+          <p class="muted">熱度 = 已報名人數 + 候補人數，只統計尚未開始的活動。</p>
+        </section>
+      </div>
+      <div class="three-col">
+        <section class="card"><h2>即將舉行</h2><div class="list" id="upcoming"></div></section>
+        <section class="card"><h2>最近報名</h2><div class="list" id="recent"></div></section>
+        <section class="card">
+          <h2>活動前一天提醒</h2>
+          <p class="muted">系統每分鐘自動檢查，對 24 小時內開始的活動，通知所有已報名學生（每人每活動只通知一次）。已發送 <strong id="reminders-sent">0</strong> 則。</p>
+          <button class="btn primary" id="remind-btn" type="button">立即檢查並發送提醒</button>
+        </section>
       </div>`;
+
+    stopLive();
+    live = { colKey: null, pie: { key: null, cur: {}, els: {}, token: null }, timer: null, stopped: false, busy: false };
+    updateDashboard(first);
+    const stamp = () => {
+      document.getElementById('live-status').textContent =
+        `即時更新中，每 ${LIVE_MS / 1000} 秒刷新（最後更新 ${new Date().toLocaleTimeString('zh-TW', { hour12: false })}）`;
+    };
+    stamp();
+
+    const mine = live;
+    mine.timer = setInterval(async () => {
+      if (mine.stopped || mine.busy || document.hidden) return;
+      mine.busy = true;
+      const dot = document.getElementById('live-dot');
+      try {
+        const d = await api('/admin/dashboard');
+        if (mine.stopped) return;
+        updateDashboard(d);
+        stamp();
+        if (dot) dot.classList.remove('off');
+      } catch {
+        if (dot) dot.classList.add('off');
+        const s = document.getElementById('live-status');
+        if (s && !mine.stopped) s.textContent = '連線中斷，稍後自動重試';
+      } finally {
+        mine.busy = false;
+      }
+    }, LIVE_MS);
 
     const btn = document.getElementById('remind-btn');
     btn.addEventListener('click', () => guarded(btn, async () => {
       const { sent } = await api('/admin/send-reminders', { method: 'POST' });
       toast(sent ? `已發送 ${sent} 則提醒` : '沒有需要新發送的提醒');
-      route();
+      updateDashboard(await api('/admin/dashboard'));
     }));
   }
 
@@ -566,6 +726,7 @@
   // ---------- 路由 ----------
   async function route() {
     const seq = ++renderSeq;
+    stopLive();
     const alive = () => seq === renderSeq;
     await refreshMe();  // 同步登入狀態（含 session 失效）與未讀通知數
     if (!alive()) return;

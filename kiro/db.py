@@ -110,6 +110,10 @@ def init_db():
         conn.close()
 
 
+SURNAMES = "王李張劉陳楊黃趙吳周"
+GIVEN_NAMES = ["雅婷", "家豪", "怡君", "承翰", "佳穎", "冠宇", "思妤", "柏翰"]
+
+
 def _seed(conn):
     users_empty = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
     events_empty = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
@@ -122,13 +126,14 @@ def _seed(conn):
         t = (now + timedelta(days=days)).replace(hour=hour, minute=minute, second=0, microsecond=0)
         return t.strftime(TIME_FMT)
 
-    def ago(hours):
-        return (now - timedelta(hours=hours)).strftime(STAMP_FMT)
+    def minutes_ago(m):
+        return (now - timedelta(minutes=m)).strftime(STAMP_FMT)
 
     soon_start = (now + timedelta(hours=20)).strftime(TIME_FMT)
     soon_deadline = (now + timedelta(hours=10)).strftime(TIME_FMT)
 
-    users = [
+    # 具名帳號（密碼皆 1234）。示範學生 66 位為 user01~user66@test.com，用來填充報名與候補名單。
+    named = [
         ("管理員", "admin@test.com", "admin"),
         ("測試學生", "student@test.com", "user"),
         ("王小明", "ming@test.com", "user"),
@@ -136,45 +141,53 @@ def _seed(conn):
         ("林小美", "mei@test.com", "user"),
         ("張大同", "tung@test.com", "user"),
     ]
+    fillers = [
+        (SURNAMES[i % 10] + GIVEN_NAMES[(i // 10) % len(GIVEN_NAMES)], f"user{i + 1:02d}@test.com", "user")
+        for i in range(66)
+    ]
+    # 候選人池：前 4 位是具名學生，其餘為示範學生，共 70 位
+    pool = ["ming@test.com", "hua@test.com", "mei@test.com", "tung@test.com"] + [f[1] for f in fillers]
+
     events = [
-        # (標題, 活動時間, 地點, 截止時間, 名額, 簡介, 已報名者 email 清單, 候補者 email 清單)
+        # (標題, 活動時間, 地點, 截止時間, 名額, 簡介, 已報名 email 清單, 候補 email 清單)
         (
             "資工系迎新茶會", at(7, 14), "學生活動中心 2F", at(5, 23, 59), 50,
             "歡迎新生加入資工系大家庭！現場有茶點、系學會介紹與學長姊經驗分享，"
             "也會有小遊戲與抽獎，歡迎帶著好奇心來認識新朋友。",
-            ["ming@test.com", "hua@test.com"], [],
+            pool[0:50],                                  # 50 / 50，已額滿
+            ["student@test.com"] + pool[50:64],          # 候補 15 人，測試學生排第 1 位
         ),
         (
-            "AI 工作坊：用 Python 做出第一個模型", at(10, 9), "資訊大樓 305 電腦教室", at(8, 23, 59), 3,
+            "AI 工作坊：用 Python 做出第一個模型", at(10, 9), "資訊大樓 305 電腦教室", at(8, 23, 59), 30,
             "從零開始，用三小時完成資料前處理、訓練與評估。\n"
             "請自備筆電並先安裝 Python 3。名額有限，額滿為止。",
-            ["ming@test.com", "hua@test.com", "mei@test.com"],  # 已額滿
-            ["tung@test.com"],                                    # 候補第 1 位
+            pool[0:20], [],                              # 20 / 30，可報名
         ),
         (
             "校園路跑嘉年華", at(2, 8), "田徑場", at(-1, 23, 59), 100,
             "5K 休閒路跑，完賽即贈紀念毛巾與運動飲料。本活動報名已截止，歡迎現場加油。",
-            ["tung@test.com"], [],  # 報名已截止
+            pool[5:50], [],                              # 45 / 100，報名已截止
         ),
         (
             # 約 20 小時後開始：伺服器啟動時就會觸發「活動前一天提醒」
             "社團博覽會", soon_start, "中央廣場", soon_deadline, 60,
             "各社團擺攤招募新血，現場有闖關遊戲與小禮物。測試學生已報名此活動，"
             "可在「通知」頁看到活動前一天提醒。",
-            ["student@test.com", "mei@test.com", "tung@test.com"], [],
+            ["student@test.com"] + pool[20:59], [],      # 40 / 60，測試學生已報名
         ),
     ]
 
     conn.execute("BEGIN")
     try:
         ids = {}
-        for name, email, role in users:
+        shared_hash = hash_password("1234")  # Seed 帳號密碼相同，共用同一組雜湊以加快啟動
+        for name, email, role in named + fillers:
             cur = conn.execute(
                 "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?,?,?,?,?)",
-                (name, email, hash_password("1234"), role, now_stamp()),
+                (name, email, shared_hash, role, now_stamp()),
             )
             ids[email] = cur.lastrowid
-        for title, start, place, deadline, cap, desc, attendees, waiters in events:
+        for n, (title, start, place, deadline, cap, desc, attendees, waiters) in enumerate(events):
             cur = conn.execute(
                 "INSERT INTO events (title, start_time, location, deadline, capacity, description, created_at)"
                 " VALUES (?,?,?,?,?,?,?)",
@@ -183,12 +196,12 @@ def _seed(conn):
             for i, email in enumerate(attendees):
                 conn.execute(
                     "INSERT INTO registrations (event_id, user_id, created_at) VALUES (?,?,?)",
-                    (cur.lastrowid, ids[email], ago(30 - i * 5)),
+                    (cur.lastrowid, ids[email], minutes_ago(3000 - i * 30 - n * 7)),
                 )
             for i, email in enumerate(waiters):
                 conn.execute(
                     "INSERT INTO waitlist (event_id, user_id, created_at) VALUES (?,?,?)",
-                    (cur.lastrowid, ids[email], ago(10 - i)),
+                    (cur.lastrowid, ids[email], minutes_ago(600 - i * 10)),
                 )
         conn.execute("COMMIT")
     except Exception:

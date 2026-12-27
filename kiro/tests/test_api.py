@@ -76,14 +76,21 @@ class ApiTest(unittest.TestCase):
         return {e["title"]: e for e in c.call("GET", "/api/events")[1]["events"]}
 
     def test_seed_data_and_states(self):
+        AI = "AI 工作坊：用 Python 做出第一個模型"
         ev = self.events(self.client())
         self.assertGreaterEqual(len(ev), 4)  # 其他測試可能已新增活動
-        self.assertEqual(ev["資工系迎新茶會"]["state"], "open")
-        self.assertEqual(ev["AI 工作坊：用 Python 做出第一個模型"]["state"], "full")
-        self.assertEqual(ev["AI 工作坊：用 Python 做出第一個模型"]["remaining"], 0)
-        self.assertEqual(ev["AI 工作坊：用 Python 做出第一個模型"]["waitlist_count"], 1)
-        self.assertEqual(ev["校園路跑嘉年華"]["state"], "closed")
-        self.assertEqual(self.events(self.client("student@test.com"))["社團博覽會"]["state"], "registered")
+        tea, ai, run, expo = ev["資工系迎新茶會"], ev[AI], ev["校園路跑嘉年華"], ev["社團博覽會"]
+        # 迎新茶會：50/50 額滿、候補 15 人
+        self.assertEqual((tea["state"], tea["registered_count"], tea["capacity"], tea["waitlist_count"]), ("full", 50, 50, 15))
+        # AI 工作坊：名額上限 30、約 20 人報名，可報名
+        self.assertEqual((ai["state"], ai["registered_count"], ai["capacity"], ai["remaining"]), ("open", 20, 30, 10))
+        # 校園路跑嘉年華：45 人報名，已截止
+        self.assertEqual((run["state"], run["registered_count"]), ("closed", 45))
+        # 社團博覽會：40 人報名
+        self.assertEqual((expo["state"], expo["registered_count"]), ("open", 40))
+        student = self.events(self.client("student@test.com"))
+        self.assertEqual(student["社團博覽會"]["state"], "registered")
+        self.assertEqual((student["資工系迎新茶會"]["state"], student["資工系迎新茶會"]["waitlist_position"]), ("waitlisted", 1))
 
     def test_login(self):
         c = self.client()
@@ -97,20 +104,20 @@ class ApiTest(unittest.TestCase):
         c = self.client()
         c.call("POST", "/api/register", {"name": "新同學", "email": "New@Test.com", "password": "abcd"})
         self.assertEqual(c.call("POST", "/api/register", {"name": "x", "email": "new@test.com", "password": "abcd"})[0], 409)
-        target = self.events(c)["資工系迎新茶會"]
+        target = self.events(c)["AI 工作坊：用 Python 做出第一個模型"]
         before = target["remaining"]
         self.assertEqual(c.call("POST", f"/api/events/{target['id']}/register")[0], 201)
         self.assertEqual(c.call("POST", f"/api/events/{target['id']}/register")[0], 409)  # 重複報名
         mine = c.call("GET", "/api/my-registrations")[1]["registrations"]
-        self.assertEqual([m["title"] for m in mine], ["資工系迎新茶會"])
-        self.assertEqual(self.events(c)["資工系迎新茶會"]["remaining"], before - 1)
+        self.assertEqual([m["title"] for m in mine], ["AI 工作坊：用 Python 做出第一個模型"])
+        self.assertEqual(self.events(c)["AI 工作坊：用 Python 做出第一個模型"]["remaining"], before - 1)
         self.assertEqual(c.call("DELETE", f"/api/registrations/{mine[0]['registration_id']}")[0], 200)
-        self.assertEqual(self.events(c)["資工系迎新茶會"]["remaining"], before)  # 取消後名額 +1
+        self.assertEqual(self.events(c)["AI 工作坊：用 Python 做出第一個模型"]["remaining"], before)  # 取消後名額 +1
 
     def test_full_and_closed_events_reject(self):
         c = self.client("student@test.com")
         ev = self.events(c)
-        self.assertEqual(c.call("POST", f"/api/events/{ev['AI 工作坊：用 Python 做出第一個模型']['id']}/register")[0], 409)
+        self.assertEqual(c.call("POST", f"/api/events/{ev['資工系迎新茶會']['id']}/register")[0], 409)
         status, data = c.call("POST", f"/api/events/{ev['校園路跑嘉年華']['id']}/register")
         self.assertEqual(status, 400)
         self.assertIn("截止", data["error"])
@@ -253,12 +260,22 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(sum(d["status"].values()), t["events"])
         self.assertTrue(all(0 <= e["fill_rate"] <= 100 for e in d["events"]))
         self.assertLessEqual(len(d["recent"]), 10)
+        pop = d["popular"]
+        items = pop["items"]
+        self.assertEqual(pop["total"], sum(i["heat"] for i in items))
+        self.assertAlmostEqual(sum(i["share"] for i in items), 1.0, places=6)
+        self.assertEqual([i["title"] for i in items[:4]],
+                         ["資工系迎新茶會", "校園路跑嘉年華", "社團博覽會", "AI 工作坊：用 Python 做出第一個模型"])
+        self.assertEqual(items[0]["heat"], 65)  # 已報名 50 + 候補 15
+        self.assertEqual(items, sorted(items, key=lambda i: -i["heat"]))
 
     def test_admin_event_registrations_include_waitlist(self):
-        ai = self.events(self.client())["AI 工作坊：用 Python 做出第一個模型"]
-        data = self.client("admin@test.com").call("GET", f"/api/admin/events/{ai['id']}/registrations")[1]
-        self.assertEqual(data["waitlist"][0]["name"], "張大同")
-        self.assertEqual(data["waitlist"][0]["position"], 1)
+        tea = self.events(self.client())["資工系迎新茶會"]
+        data = self.client("admin@test.com").call("GET", f"/api/admin/events/{tea['id']}/registrations")[1]
+        self.assertEqual(len(data["registrations"]), 50)
+        self.assertEqual(len(data["waitlist"]), 15)
+        self.assertEqual((data["waitlist"][0]["name"], data["waitlist"][0]["position"]), ("測試學生", 1))
+        self.assertEqual([w["position"] for w in data["waitlist"]], list(range(1, 16)))
 
     def test_static_files_and_path_traversal(self):
         c = self.client()
